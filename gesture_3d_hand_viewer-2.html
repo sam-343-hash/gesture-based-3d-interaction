@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gesture 3D Hand Viewer</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #080a10; display: flex; align-items: center; justify-content: center; min-height: 100vh; font-family: 'Courier New', monospace; }
+#wrap { position: relative; width: 800px; height: 560px; background: #0a0c12; border-radius: 16px; overflow: hidden; border: 1px solid rgba(255,255,255,0.08); }
+#glCanvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#camCanvas { position: absolute; bottom: 14px; right: 14px; width: 200px; height: 150px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.15); background: #000; }
+#ui { position: absolute; top: 14px; left: 14px; font-size: 11px; color: #8cf; line-height: 2.1; pointer-events: none; }
+#gesture-box { display: inline-block; padding: 2px 12px; border-radius: 12px; background: rgba(255,255,255,0.1); color: #fff; font-size: 11px; margin-left: 4px; min-width: 90px; text-align: center; }
+#start-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(10,12,18,0.97); z-index: 10; gap: 18px; }
+#start-overlay h2 { color: #fff; font-size: 22px; font-weight: 400; letter-spacing: 2px; text-transform: uppercase; }
+#start-overlay p { color: rgba(255,255,255,0.45); font-size: 13px; text-align: center; max-width: 320px; line-height: 1.7; font-family: sans-serif; }
+#startBtn { padding: 11px 32px; border-radius: 24px; border: 1px solid rgba(255,255,255,0.3); background: rgba(255,255,255,0.08); color: #fff; font-size: 14px; cursor: pointer; letter-spacing: 1px; transition: background 0.2s; font-family: 'Courier New', monospace; }
+#startBtn:hover { background: rgba(255,255,255,0.18); }
+#gestures-guide { position: absolute; top: 14px; right: 14px; font-size: 10px; color: rgba(255,255,255,0.4); line-height: 2.1; text-align: right; pointer-events: none; }
+#model-name { position: absolute; bottom: 178px; right: 14px; font-size: 12px; color: rgba(255,255,255,0.55); letter-spacing: 1px; }
+#loading-mp { color: rgba(255,255,255,0.4); font-size: 12px; }
+#hint { position: absolute; bottom: 14px; left: 14px; font-size: 10px; color: rgba(255,255,255,0.25); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="glCanvas"></canvas>
+  <canvas id="camCanvas"></canvas>
+
+  <div id="ui">
+    Yaw:&nbsp;&nbsp; <span id="yaw">0.0</span>°<br>
+    Pitch: <span id="pitch">0.0</span>°<br>
+    Zoom:&nbsp; <span id="zoom">1.00</span>x<br>
+    Gesture: <span id="gesture-box">NONE</span>
+  </div>
+
+  <div id="gestures-guide">
+    ☝ one finger → rotate<br>
+    🤏 pinch → zoom<br>
+    ✌ two fingers → swipe model<br>
+    ✊ fist → freeze<br>
+    🖐 open palm → reset<br>
+  </div>
+
+  <div id="model-name"></div>
+  <div id="hint">gesture_3d_hand_viewer · built with mediapipe + webgl</div>
+
+  <div id="start-overlay">
+    <h2>Gesture 3D Viewer</h2>
+    <p>Control a 3D model with your hand using your webcam and MediaPipe hand tracking.</p>
+    <div id="loading-mp">Loading hand tracking library...</div>
+    <button id="startBtn" style="display:none" onclick="startCamera()">Enable Camera</button>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script>
+const glCv = document.getElementById('glCanvas');
+const camCv = document.getElementById('camCanvas');
+const camCtx = camCv.getContext('2d');
+const overlay = document.getElementById('start-overlay');
+const loadingTxt = document.getElementById('loading-mp');
+const startBtn = document.getElementById('startBtn');
+
+const gl = glCv.getContext('webgl');
+function resizeGL() {
+  const r = glCv.parentElement.getBoundingClientRect();
+  glCv.width = r.width * devicePixelRatio;
+  glCv.height = r.height * devicePixelRatio;
+  gl.viewport(0,0,glCv.width,glCv.height);
+}
+resizeGL();
+window.addEventListener('resize', resizeGL);
+
+const VS = `attribute vec3 aPos,aNorm;uniform mat4 uMod,uView,uProj;varying vec3 vN,vP;void main(){vec4 w=uMod*vec4(aPos,1.);vP=w.xyz;vN=mat3(uMod)*aNorm;gl_Position=uProj*uView*w;}`;
+const FS = `precision mediump float;varying vec3 vN,vP;uniform vec3 uCol,uL,uCam;void main(){vec3 N=normalize(vN),L=normalize(uL-vP),V=normalize(uCam-vP),H=normalize(L+V);float d=max(dot(N,L),0.),s=pow(max(dot(N,H),0.),40.);gl_FragColor=vec4(uCol*(0.2+d*0.7)+s*0.4,1.);}`;
+
+function mkS(t,src){const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);return s;}
+const prog=gl.createProgram();
+gl.attachShader(prog,mkS(gl.VERTEX_SHADER,VS));
+gl.attachShader(prog,mkS(gl.FRAGMENT_SHADER,FS));
+gl.linkProgram(prog);gl.useProgram(prog);
+
+const aPos=gl.getAttribLocation(prog,'aPos'),aNorm=gl.getAttribLocation(prog,'aNorm');
+const uMod=gl.getUniformLocation(prog,'uMod'),uView=gl.getUniformLocation(prog,'uView'),uProj=gl.getUniformLocation(prog,'uProj');
+const uCol=gl.getUniformLocation(prog,'uCol'),uL=gl.getUniformLocation(prog,'uL'),uCam=gl.getUniformLocation(prog,'uCam');
+
+function makeBuf(verts,norms){
+  const d=[];
+  for(let i=0;i<verts.length/3;i++){d.push(verts[i*3],verts[i*3+1],verts[i*3+2],norms[i*3],norms[i*3+1],norms[i*3+2]);}
+  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(d),gl.STATIC_DRAW);
+  return{b,count:verts.length/3};
+}
+function faceN(vs,idx){
+  const ns=new Array(vs.length).fill(0);
+  for(let i=0;i<idx.length;i+=3){
+    const a=idx[i],b=idx[i+1],c=idx[i+2];
+    const ax=vs[a*3],ay=vs[a*3+1],az=vs[a*3+2],bx=vs[b*3],by=vs[b*3+1],bz=vs[b*3+2],cx=vs[c*3],cy=vs[c*3+1],cz=vs[c*3+2];
+    const ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az;
+    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+    [a,b,c].forEach(i=>{ns[i*3]+=nx;ns[i*3+1]+=ny;ns[i*3+2]+=nz;});
+  }
+  for(let i=0;i<ns.length;i+=3){const l=Math.sqrt(ns[i]**2+ns[i+1]**2+ns[i+2]**2)||1;ns[i]/=l;ns[i+1]/=l;ns[i+2]/=l;}
+  return ns;
+}
+function expand(vs,idx,ns){const ev=[],en=[];for(const i of idx){ev.push(vs[i*3],vs[i*3+1],vs[i*3+2]);en.push(ns[i*3],ns[i*3+1],ns[i*3+2]);}return makeBuf(ev,en);}
+
+const cv=[-1,-1,-1,1,-1,-1,1,1,-1,-1,1,-1,-1,-1,1,1,-1,1,1,1,1,-1,1,1];
+const ci=[0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,1,5,6,1,6,2,2,6,7,2,7,3,3,7,4,3,4,0];
+const cube=expand(cv,ci,faceN(cv,ci));
+
+function makeSphere(st,sl){
+  const vs=[],ns=[],idx=[];
+  for(let i=0;i<=st;i++){const phi=Math.PI*i/st;for(let j=0;j<=sl;j++){const th=2*Math.PI*j/sl,x=Math.sin(phi)*Math.cos(th),y=Math.cos(phi),z=Math.sin(phi)*Math.sin(th);vs.push(x,y,z);ns.push(x,y,z);}}
+  for(let i=0;i<st;i++)for(let j=0;j<sl;j++){const a=i*(sl+1)+j,b=a+sl+1;idx.push(a,b,a+1,b,b+1,a+1);}
+  const ev=[],en=[];for(const i of idx){ev.push(vs[i*3],vs[i*3+1],vs[i*3+2]);en.push(ns[i*3],ns[i*3+1],ns[i*3+2]);}
+  return makeBuf(ev,en);
+}
+const sphere=makeSphere(20,28);
+
+function makeTorus(R,r,S,s){
+  const vs=[],ns=[],idx=[];
+  for(let i=0;i<=S;i++){const u=2*Math.PI*i/S;for(let j=0;j<=s;j++){const v=2*Math.PI*j/s;vs.push((R+r*Math.cos(v))*Math.cos(u),r*Math.sin(v),(R+r*Math.cos(v))*Math.sin(u));ns.push(Math.cos(v)*Math.cos(u),Math.sin(v),Math.cos(v)*Math.sin(u));}}
+  for(let i=0;i<S;i++)for(let j=0;j<s;j++){const a=i*(s+1)+j,b=a+s+1;idx.push(a,b,a+1,b,b+1,a+1);}
+  const ev=[],en=[];for(const i of idx){ev.push(vs[i*3],vs[i*3+1],vs[i*3+2]);en.push(ns[i*3],ns[i*3+1],ns[i*3+2]);}
+  return makeBuf(ev,en);
+}
+const torus=makeTorus(0.7,0.28,40,20);
+
+const models=[
+  {name:'Cube',   geo:cube,   color:[0.4,0.7,1.0]},
+  {name:'Sphere', geo:sphere, color:[1.0,0.45,0.35]},
+  {name:'Torus',  geo:torus,  color:[0.35,0.9,0.6]},
+];
+let curM=0;
+
+const norm3=v=>{const l=Math.sqrt(v[0]**2+v[1]**2+v[2]**2)||1;return v.map(x=>x/l);};
+const sub3=(a,b)=>a.map((x,i)=>x-b[i]);
+const dot3=(a,b)=>a.reduce((s,x,i)=>s+x*b[i],0);
+const cross3=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+function lookAt(eye,at,up){const z=norm3(sub3(eye,at)),x=norm3(cross3(up,z)),y=cross3(z,x);return new Float32Array([x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot3(x,eye),-dot3(y,eye),-dot3(z,eye),1]);}
+function persp(fov,asp,n,f){const t=1/Math.tan(fov*Math.PI/360),rng=n-f;return new Float32Array([t/asp,0,0,0,0,t,0,0,0,0,(n+f)/rng,-1,0,0,2*n*f/rng,0]);}
+function mul4(a,b){const r=new Float32Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++)for(let k=0;k<4;k++)r[i*4+j]+=a[i*4+k]*b[k*4+j];return r;}
+function rotY(a){const c=Math.cos(a),s=Math.sin(a);return new Float32Array([c,0,s,0,0,1,0,0,-s,0,c,0,0,0,0,1]);}
+function rotX(a){const c=Math.cos(a),s=Math.sin(a);return new Float32Array([1,0,0,0,0,c,-s,0,0,s,c,0,0,0,0,1]);}
+function scaleMat(s){return new Float32Array([s,0,0,0,0,s,0,0,0,0,s,0,0,0,0,1]);}
+
+let yaw=20,pitch=15,zoom=1.0,frozen=false;
+let tYaw=20,tPitch=15,tZoom=1.0;
+let gestureText='NONE';
+let prevWristX=null,swipeCooldown=0;
+let fistSince=null,palmSince=null;
+
+function fingerCount(lm){
+  const tips=[8,12,16,20],pips=[6,10,14,18];
+  let c=0;
+  for(let i=0;i<4;i++)if(lm[tips[i]].y<lm[pips[i]].y-0.03)c++;
+  return c;
+}
+function isPinch(lm){const dx=lm[4].x-lm[8].x,dy=lm[4].y-lm[8].y;return Math.sqrt(dx*dx+dy*dy)<0.07;}
+function isFist(lm){
+  const tips=[4,8,12,16,20];let close=0;
+  for(const t of tips){const dx=lm[t].x-lm[0].x,dy=lm[t].y-lm[0].y;if(Math.sqrt(dx*dx+dy*dy)<0.15)close++;}
+  return close>=4;
+}
+function isOpenPalm(lm){
+  const tips=[8,12,16,20],pips=[6,10,14,18];let ext=0;
+  for(let i=0;i<4;i++)if(lm[tips[i]].y<lm[pips[i]].y-0.02)ext++;
+  return ext>=4;
+}
+
+function processGesture(lm){
+  const now=Date.now();
+  const fc=fingerCount(lm);
+  const pinch=isPinch(lm);
+  const fist=isFist(lm);
+  const palm=isOpenPalm(lm);
+
+  if(fist){
+    if(!fistSince)fistSince=now;
+    if(now-fistSince>400){frozen=true;gestureText='FREEZE ✊';}
+    return;
+  } else { fistSince=null; }
+
+  if(palm){
+    if(!palmSince)palmSince=now;
+    if(now-palmSince>600){frozen=false;tYaw=20;tPitch=15;tZoom=1.0;gestureText='RESET 🖐';}
+    return;
+  } else { palmSince=null; }
+
+  if(frozen){gestureText='FREEZE ✊';return;}
+
+  if(pinch){
+    const d2=Math.sqrt((lm[4].x-lm[8].x)**2+(lm[4].y-lm[8].y)**2);
+    tZoom=Math.max(0.4,Math.min(3.5,1/(d2*12+0.1)));
+    gestureText='PINCH 🤏';
+    return;
+  }
+
+  if(fc===1){
+    tYaw=(lm[8].x-0.5)*160;
+    tPitch=(lm[8].y-0.5)*100;
+    gestureText='ROTATE ☝';
+  }
+
+  if(fc>=2&&fc<=3){
+    const wx=lm[0].x;
+    if(prevWristX!==null&&now>swipeCooldown){
+      const dx=wx-prevWristX;
+      if(Math.abs(dx)>0.12){
+        if(dx<0){curM=(curM-1+models.length)%models.length;gestureText='← PREV';}
+        else{curM=(curM+1)%models.length;gestureText='NEXT →';}
+        swipeCooldown=now+700;
+      }
+    }
+    prevWristX=wx;
+    if(fc===2)gestureText='SWIPE ✌';
+  } else { prevWristX=null; }
+
+  if(fc===0)gestureText='NONE';
+}
+
+gl.enable(gl.DEPTH_TEST);gl.enable(gl.CULL_FACE);
+const CAM=[0,0,5];
+
+function render(){
+  requestAnimationFrame(render);
+  const a=0.12;
+  if(!frozen){yaw+=(tYaw-yaw)*a;pitch+=(tPitch-pitch)*a;zoom+=(tZoom-zoom)*a;}
+  gl.clearColor(0.04,0.047,0.07,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const asp=glCv.width/glCv.height;
+  const proj=persp(45,asp,0.1,100);
+  const view=lookAt(CAM,[0,0,0],[0,1,0]);
+  const mod=mul4(mul4(rotX(pitch*Math.PI/180),rotY(yaw*Math.PI/180)),scaleMat(zoom*0.55));
+  gl.uniformMatrix4fv(uProj,false,proj);gl.uniformMatrix4fv(uView,false,view);gl.uniformMatrix4fv(uMod,false,mod);
+  gl.uniform3fv(uL,[3,5,4]);gl.uniform3fv(uCam,CAM);
+  const m=models[curM];
+  gl.uniform3fv(uCol,m.color);
+  gl.bindBuffer(gl.ARRAY_BUFFER,m.geo.b);
+  gl.enableVertexAttribArray(aPos);gl.enableVertexAttribArray(aNorm);
+  gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,24,0);
+  gl.vertexAttribPointer(aNorm,3,gl.FLOAT,false,24,12);
+  gl.drawArrays(gl.TRIANGLES,0,m.geo.count);
+  document.getElementById('yaw').textContent=yaw.toFixed(1);
+  document.getElementById('pitch').textContent=pitch.toFixed(1);
+  document.getElementById('zoom').textContent=zoom.toFixed(2);
+  document.getElementById('gesture-box').textContent=gestureText;
+  document.getElementById('model-name').textContent=m.name;
+}
+render();
+
+let mpHands=null;
+function initMediaPipe(){
+  try{
+    mpHands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+    mpHands.setOptions({maxNumHands:1,modelComplexity:1,minDetectionConfidence:0.65,minTrackingConfidence:0.65});
+    mpHands.onResults(onResults);
+    loadingTxt.style.display='none';
+    startBtn.style.display='block';
+  }catch(e){loadingTxt.textContent='Error loading hand tracking. Try refreshing.';}
+}
+
+function onResults(results){
+  camCv.width=camCv.offsetWidth*devicePixelRatio||320;
+  camCv.height=camCv.offsetHeight*devicePixelRatio||240;
+  camCtx.save();camCtx.scale(-1,1);
+  camCtx.drawImage(results.image,-camCv.width,0,camCv.width,camCv.height);
+  camCtx.restore();
+  if(results.multiHandLandmarks&&results.multiHandLandmarks.length>0){
+    const lm=results.multiHandLandmarks[0];
+    const mlm=lm.map(p=>({x:1-p.x,y:p.y,z:p.z}));
+    processGesture(mlm);
+    camCtx.save();camCtx.scale(camCv.width,camCv.height);
+    const conn=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+    camCtx.strokeStyle='rgba(100,220,180,0.7)';camCtx.lineWidth=0.008;
+    for(const[a,b] of conn){camCtx.beginPath();camCtx.moveTo(1-lm[a].x,lm[a].y);camCtx.lineTo(1-lm[b].x,lm[b].y);camCtx.stroke();}
+    camCtx.fillStyle='#6effc8';
+    for(const p of lm){camCtx.beginPath();camCtx.arc(1-p.x,p.y,0.012,0,Math.PI*2);camCtx.fill();}
+    camCtx.restore();
+  } else {
+    if(!frozen)gestureText='NO HAND';
+  }
+}
+
+function startCamera(){
+  const video=document.createElement('video');
+  video.style.display='none';document.body.appendChild(video);
+  overlay.style.display='none';
+  if(typeof Camera!=='undefined'){
+    const mpCamera=new Camera(video,{onFrame:async()=>{if(mpHands)await mpHands.send({image:video});},width:640,height:480});
+    mpCamera.start().catch(()=>{overlay.style.display='flex';loadingTxt.textContent='Camera denied. Please allow access.';startBtn.style.display='none';});
+  } else {
+    navigator.mediaDevices.getUserMedia({video:{width:640,height:480}}).then(stream=>{
+      video.srcObject=stream;video.play();
+      async function loop(){await mpHands.send({image:video});requestAnimationFrame(loop);}
+      loop();
+    }).catch(()=>{overlay.style.display='flex';loadingTxt.textContent='Camera denied.';});
+  }
+}
+
+setTimeout(()=>{
+  if(typeof Hands!=='undefined'){initMediaPipe();}
+  else{loadingTxt.textContent='Could not load MediaPipe. Check your connection.';}
+},2000);
+</script>
+</body>
+</html>
